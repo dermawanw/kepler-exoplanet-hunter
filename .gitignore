@@ -9,8 +9,8 @@ wheels/
 # Virtual environments
 .venv
 
-data/
+/data/
+artifacts/
 *.parquet
 *.fits
 *.npz
-artifacts/
