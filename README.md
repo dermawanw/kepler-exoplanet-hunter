@@ -1,29 +1,31 @@
 # Kepler Exoplanet Hunter
 
-End-to-end machine learning pipeline for classifying NASA Kepler Objects of Interest (KOI) into **Confirmed Exoplanets** vs. **False Positives** using official NASA Exoplanet Archive data and raw MAST transit light curves.
+Classifies NASA Kepler Objects of Interest (KOI) as confirmed exoplanets or false positives using NASA Exoplanet Archive tabular data and raw MAST transit light curves.
 
-## Pipeline Overview
+## Pipeline
 
-1. **Leakage-Free Tabular Ingestion (`fetch_koi.py`)** — Queries physical transit and stellar parameters directly from the NASA Exoplanet Archive TAP API while explicitly excluding post-hoc NASA vetting flags (`koi_score`, `koi_pdisposition`, `koi_fpflag_*`).
-2. **Tabular Baseline (`baseline_lgbm.py`)** — 5-fold `StratifiedGroupKFold` LightGBM grouped by host star (`kepid`) so multi-planet systems never leak across train/validation splits.
-3. **Light Curve Signal Processing (`preprocess.py`, `fetch_lc.py`)** — Downloads Kepler long-cadence light curves via `lightkurve`, clips upper-only stellar flares (`sigma_upper=5`), masks transits prior to Savitzky-Golay detrending (`flatten`), phase-folds on `koi_period`/`koi_time0bk`, and generates dual fixed-length binned views:
-   - **Global View (2001 bins):** Full orbit to catch secondary eclipses from eclipsing binaries.
-   - **Local View (201 bins):** Zoomed transit window (`±2.5 × duration`) to distinguish U-shaped planetary dips from V-shaped binary eclipses.
-4. **Dual-Branch 1D-CNN (`astronet_1d.py`, `train.py`)** — PyTorch AstroNet-inspired model trained with `bfloat16` AMP, `GroupNorm`, and symmetric phase-flip augmentation.
+1. **Tabular ingestion (`fetch_koi.py`):** queries physical transit and stellar parameters from the NASA Exoplanet Archive TAP API and drops post-hoc NASA vetting flags (`koi_score`, `koi_pdisposition`, `koi_fpflag_*`).
+2. **Tabular baseline (`baseline_lgbm.py`):** trains a 5-fold `StratifiedGroupKFold` LightGBM grouped by host star (`kepid`) so multi-planet systems do not leak across train and validation splits.
+3. **Light curve processing (`fetch_lc.py`, `preprocess.py`):** downloads Kepler long-cadence light curves via `lightkurve`, clips upper-only stellar flares (`sigma_upper=5`), masks transits before Savitzky-Golay detrending (`flatten`), phase-folds on `koi_period` and `koi_time0bk`, and builds two fixed-length binned views:
+   - Global view (2001 bins): full orbit to catch secondary eclipses from eclipsing binaries.
+   - Local view (201 bins): zoomed transit window (`±2.5 × duration`) to separate U-shaped planetary dips from V-shaped binary eclipses.
+4. **Dual-branch 1D-CNN (`astronet_1d.py`, `train.py`):** trains a PyTorch AstroNet-style model with `bfloat16` AMP, `GroupNorm`, and symmetric phase-flip augmentation.
 
 ## Results
 
-### 1. Full Tabular Benchmark (5-Fold `StratifiedGroupKFold` by `kepid`)
+### 1. Full tabular benchmark (5-fold `StratifiedGroupKFold` by `kepid`)
+
 Evaluated on all 7,587 labeled KOIs (2,748 `CONFIRMED`, 4,839 `FALSE POSITIVE`; 1,977 `CANDIDATE` held out):
 
 | Model | PR-AUC | ROC-AUC | F1 @ 0.50 |
 | :--- | :---: | :---: | :---: |
-| LightGBM (8 physical features) | **0.9508** | 0.9745 | 0.8957 |
+| LightGBM (8 physical features) | 0.9508 | 0.9745 | 0.8957 |
 
 Top gain features: `koi_prad`, `koi_period`, `koi_model_snr`, `koi_duration`.
 
-### 2. Matched Validation Comparison (Raw Light Curves vs. Tabular)
-Evaluated on the exact same 76 held-out validation targets (from 379 successfully processed light curves out of 500 sampled, grouped by `kepid`):
+### 2. Matched validation comparison (raw light curves vs. tabular)
+
+Evaluated on the same 76 held-out validation targets (from 379 processed light curves out of 500 sampled, grouped by `kepid`):
 
 | Model | Input Modality | PR-AUC | ROC-AUC | F1 @ 0.50 |
 | :--- | :--- | :---: | :---: | :---: |
@@ -34,17 +36,18 @@ AstroNet-1D confusion matrix at `threshold=0.50`: `[[34 TN, 6 FP], [6 FN, 30 TP]
 
 ![Precision-Recall Curve](reports/pr_curve.png)
 
-### Error Analysis
-Highest-confidence False Positives and False Negatives from AstroNet-1D on the validation split:
+### Error analysis
+
+Highest-confidence false positives and false negatives from AstroNet-1D on the validation split:
 
 ![Error Analysis](reports/error_analysis.png)
 
-Inspecting the highest-confidence errors reveals two concrete failure modes:
+The top errors fall into two failure modes:
 
-1. **SNR-to-Noise Shortcut from Min-Scaling (`K00217.01`, `K00201.01` — FN):** Normalizing each curve to a minimum of `-1.0` compresses baseline scatter on very deep, high-SNR transits. Because eclipsing binaries dominate the deep-transit tail of the catalog, the 1D-CNN associates razor-flat baselines with `FALSE POSITIVE` and misclassifies clean, U-shaped deep planetary transits. Similarly, `K00072.01` (FN) shows an unusually wide transit relative to its orbital period in the global view (~10% of phase), resembling a close binary.
-2. **Modality Ceiling on Diluted Signals (`K02207.01`, `K02151.01`, `K02618.01` — FP):** All three show noisy baselines, narrow primary dips, and no visible secondary eclipse—visually indistinguishable from small planets in 1D flux alone (e.g., background eclipsing binaries require centroid offsets or stellar radius context to rule out).
+1. **Min-scaling shortcut (`K00217.01`, `K00201.01`, FN):** normalizing each curve to a minimum of `-1.0` compresses baseline scatter on deep, high-SNR transits. Because eclipsing binaries dominate the deep-transit tail of the catalog, the 1D-CNN associates flat baselines with `FALSE POSITIVE` and misclassifies clean, U-shaped deep planetary transits. `K00072.01` (FN) also shows an unusually wide transit relative to its orbital period in the global view (~10% of phase), so it looks like a close binary.
+2. **1D flux ambiguity on diluted signals (`K02207.01`, `K02151.01`, `K02618.01`, FP):** all three have noisy baselines, narrow primary dips, and no visible secondary eclipse. In 1D flux alone, they look like small planets; ruling out background eclipsing binaries requires centroid offsets or stellar radius context.
 
-**Actionable improvement for v2:** Fuse the 1D-CNN visual embedding with scalar physical metadata (raw transit depth, stellar radius, and SNR) in a multimodal head so the model does not have to infer transit depth indirectly from normalized baseline noise.
+**Next step (v2):** fuse the 1D-CNN embedding with scalar metadata (raw transit depth, stellar radius, and SNR) in a multimodal head so the model does not infer transit depth indirectly from normalized baseline noise.
 
 ## Setup & Reproduction
 
